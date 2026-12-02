@@ -1486,7 +1486,7 @@ app.post('/courier/deliveries/:id/accept', auth, courierOnly, wrap(async (req, r
      RETURNING *`,
     [req.params.id, req.user.id],
   );
-  if (!rows[0]) throw httpErr(400, 'Course indisponible ou déjà prise.', { code: 'err_ride_unavailable' });
+  if (!rows[0]) throw httpErr(400, 'Livraison indisponible ou déjà prise.', { code: 'err_ride_unavailable' });
   pushAdmins('a_courier_accepted', orderVars(rows[0]), { type: 'order', order_id: rows[0].id });
   res.json(courierView(rows[0]));
 }));
@@ -1495,7 +1495,7 @@ app.post('/courier/deliveries/:id/refuse', auth, courierOnly, wrap(async (req, r
   if (!isUuid(req.params.id)) throw httpErr(404, 'Livraison introuvable.');
   const o = (await q(`SELECT * FROM orders WHERE id=$1 AND courier_id=$2 AND status IN ('ready','out_for_delivery')`, [req.params.id, req.user.id])).rows[0];
   if (!o) throw httpErr(404, 'Livraison introuvable.');
-  if (o.status === 'out_for_delivery') throw httpErr(400, 'Course déjà démarrée : terminez-la avec le code client.', { code: 'err_ride_started' });
+  if (o.status === 'out_for_delivery') throw httpErr(400, 'Livraison déjà démarrée : terminez-la avec le code client.', { code: 'err_ride_started' });
   await q(`UPDATE orders SET courier_id=NULL, assigned_at=NULL, updated_at=now() WHERE id=$1`, [o.id]);
   pushAdmins('a_courier_refused', orderVars(o), { type: 'order', order_id: o.id });
   res.json({ ok: true });
