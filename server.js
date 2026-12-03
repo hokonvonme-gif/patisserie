@@ -1183,6 +1183,101 @@ app.get('/pay/return', (_req, res) => {
 });
 
 // ── Espace propriétaire ──────────────────────────────────────────────────────
+// ── Assistant IA (Groq, comme DIFA) : traduction des messages clients + assistante pour la responsable ───────
+// Gratuit : clés Groq (https://console.groq.com) séparées par des virgules dans GROQ_API_KEYS ; rotation automatique si une clé est limitée.
+const GROQ_MODEL = env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const GROQ_KEYS = String(env.GROQ_API_KEYS || env.GROQ_API_KEY || '').split(/[,;\s]+/).map((k) => k.trim()).filter(Boolean);
+let groqIdx = 0;
+
+async function callGroq(messages, { temperature = 0.4, maxTokens = 2500 } = {}) {
+  if (!GROQ_KEYS.length) throw httpErr(503, "L'assistant est temporairement indisponible. Réessayez dans quelques minutes.", { code: 'ai_unavailable' });
+  let last = null;
+  for (let a = 0; a < GROQ_KEYS.length; a++) {
+    const key = GROQ_KEYS[groqIdx];
+    groqIdx = (groqIdx + 1) % GROQ_KEYS.length;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 50000);
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: GROQ_MODEL, messages, temperature, max_tokens: maxTokens }),
+        signal: ctl.signal,
+      });
+      if (!r.ok) { last = new Error(`HTTP ${r.status}`); continue; } // 429 / 401 / 403 → clé suivante
+      const j = await r.json();
+      const txt = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+      if (txt) return String(txt);
+      last = new Error('réponse vide');
+    } catch (e) { last = e; } finally { clearTimeout(timer); }
+  }
+  console.warn('[IA] toutes les clés ont échoué :', last && last.message);
+  throw httpErr(503, "L'assistant est temporairement indisponible. Réessayez dans quelques minutes.", { code: 'ai_unavailable' });
+}
+
+/** Retire le markdown des réponses (texte brut lisible sur téléphone). */
+function cleanReply(input) {
+  let s = String(input || '');
+  s = s.replace(/\*\*\*(.*?)\*\*\*/gs, '$1').replace(/\*\*(.*?)\*\*/gs, '$1').replace(/__(.*?)__/gs, '$1');
+  s = s.replace(/`{1,3}([^`]*)`{1,3}/g, '$1').replace(/^#{1,6}\s+/gm, '').replace(/^\s*[*+]\s+/gm, '- ');
+  s = s.replace(/^-{3,}$/gm, '').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+}
+
+const aiLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Trop de demandes à l’assistant. Réessayez dans quelques minutes.' } });
+const translateCache = new Map();
+
+// Traduction vers le français (un client qui écrit dans une autre langue → la responsable lit le français)
+app.post('/ai/translate', auth, aiLimiter, wrap(async (req, res) => {
+  const text = String((req.body && req.body.text) || '').trim().slice(0, 3000);
+  if (!text) throw httpErr(400, 'Texte requis.');
+  const key = crypto.createHash('sha1').update(text).digest('hex');
+  if (translateCache.has(key)) return res.json({ text: translateCache.get(key), cached: true });
+  const out = cleanReply(await callGroq([
+    {
+      role: 'system',
+      content: 'Tu es un traducteur professionnel pour une pâtisserie au Togo. Traduis le texte de l’utilisateur en français naturel et poli. '
+        + 'Conserve exactement : les chiffres, montants, codes de commande, noms propres, adresses, numéros de téléphone, emojis, retours à la ligne, tirets et puces. '
+        + 'Si le texte est déjà en français, renvoie-le tel quel. Réponds UNIQUEMENT avec la traduction : aucun commentaire, aucune explication, aucun guillemet autour.',
+    },
+    { role: 'user', content: text },
+  ], { temperature: 0.1, maxTokens: 3000 }));
+  if (!out) throw httpErr(503, 'Traduction indisponible pour le moment.');
+  if (translateCache.size > 500) translateCache.delete(translateCache.keys().next().value);
+  translateCache.set(key, out);
+  res.json({ text: out });
+}));
+
+// Assistante de la responsable : questions dans tous les domaines, traduction, rédaction de réponses aux clients
+const chatHistories = new Map();
+async function assistantPrompt() {
+  const st = await getSettings();
+  return `Tu es l'assistante personnelle de la responsable de la pâtisserie « ${st.shop_name || 'la pâtisserie'} » (Togo). Tu l'aides dans TOUS les domaines, sans limite de sujet : gestion de la pâtisserie, recettes et techniques de pâtisserie, idées de gâteaux, prix et marges, comptabilité simple, marketing et réseaux sociaux, relation client, organisation du travail, rédaction, mais aussi culture générale, santé, droit, études, informatique, vie quotidienne, etc.
+
+LANGUE : réponds en français par défaut. Si elle demande une autre langue, utilise-la.
+TRADUCTION : si elle colle un message écrit dans une autre langue, traduis-le en français, puis propose si utile une réponse polie. Si elle veut répondre à un client dans la langue du client, rédige la réponse dans cette langue ET donne aussi la version française.
+FORMAT : texte brut uniquement (pas de markdown, pas d'astérisques, pas de titres #). Listes avec de simples tirets "-". Réponses claires, concrètes et complètes, avec des étapes pratiques ou des exemples quand c'est utile.
+PRUDENCE : pour la santé, le droit, l'argent ou les décisions importantes, donne des repères généraux et recommande un professionnel quand c'est nécessaire. Ne prétends jamais avoir accès à ses commandes ou à ses données : tu n'as que cette conversation.
+Date du jour : ${new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}.`;
+}
+app.post('/ai/chat', auth, adminOnly, aiLimiter, wrap(async (req, res) => {
+  const message = String((req.body && req.body.message) || '').trim().slice(0, 4000);
+  if (!message) throw httpErr(400, 'Message requis.');
+  const hist = chatHistories.get(req.user.id) || [];
+  const reply = cleanReply(await callGroq([
+    { role: 'system', content: await assistantPrompt() },
+    ...hist,
+    { role: 'user', content: message },
+  ], { temperature: 0.6, maxTokens: 4096 })) || 'Désolé, je n’ai pas pu générer de réponse.';
+  hist.push({ role: 'user', content: message }, { role: 'assistant', content: reply });
+  chatHistories.set(req.user.id, hist.slice(-20));
+  res.json({ reply });
+}));
+app.delete('/ai/chat', auth, adminOnly, wrap(async (req, res) => {
+  chatHistories.delete(req.user.id);
+  res.json({ ok: true });
+}));
+
 const admin = express.Router();
 admin.use(auth, adminOnly);
 admin.use((req, res, next) => {
@@ -1829,6 +1924,7 @@ app.use((err, req, res, _next) => {
     await ensureBucket();
     if (!env.ADMIN_PHONE) console.warn('⚠️  ADMIN_PHONE est vide : personne ne peut s’inscrire comme responsable.');
     if (!enabledProviders().length) console.warn('⚠️  Aucune clé de paiement (Flutterwave/Paystack) : la livraison est désactivée tant que le paiement en ligne n’est pas configuré.');
+    if (!GROQ_KEYS.length) console.warn('⚠️  GROQ_API_KEYS est vide : l’assistant IA et la traduction des messages clients sont désactivés.');
     if (env.OTP_DEBUG === 'true' && IS_PROD) console.warn('⚠️  OTP_DEBUG ignoré en production (sécurité).');
     app.listen(PORT, '0.0.0.0', () => console.log(`✅ API pâtisserie démarrée sur le port ${PORT}`));
   } catch (e) {
