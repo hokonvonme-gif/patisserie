@@ -471,11 +471,8 @@ async function publicUser(row) {
 const courierOnly = (req, _res, next) => (req.user && (req.user.role === 'courier' || req.user.role === 'admin') ? next() : next(httpErr(403, 'Réservé aux livreurs enregistrés.', { code: 'err_courier_only' })));
 const adminOnly = (req, _res, next) => (req.user && req.user.role === 'admin' ? next() : next(httpErr(403, 'Réservé à la propriétaire.')));
 
-app.post('/auth/request-otp', otpLimiter, wrap(async (req, res) => {
-  const phone = digits(req.body.phone);
-  if (phone.length < 8 || phone.length > 15) {
-    throw httpErr(400, 'Numéro de téléphone invalide.', { code: 'err_phone_invalid' });
-  }
+/** Génère et envoie un code SMS à 6 chiffres (limites : 1/minute, 5/heure) — utilisé à l'inscription par SMS et au mot de passe oublié. */
+async function sendOtpCode(phone, appHashRaw) {
   const prev = (await q('SELECT last_sent FROM otp_codes WHERE phone=$1', [phone])).rows[0];
   if (prev) {
     const wait = 60 - Math.floor((Date.now() - new Date(prev.last_sent).getTime()) / 1000);
@@ -499,7 +496,7 @@ app.post('/auth/request-otp', otpLimiter, wrap(async (req, res) => {
      ON CONFLICT (phone) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, tries = 0, last_sent = now()`,
     [phone, hashOtp(code)],
   );
-  const appHash = String(req.body.app_hash || '').trim();
+  const appHash = String(appHashRaw || '').trim();
   const withHash = /^[A-Za-z0-9+/=]{11}$/.test(appHash);
   const brand = env.SMS_BRAND || 'Patisserie';
   const text = withHash
@@ -507,6 +504,15 @@ app.post('/auth/request-otp', otpLimiter, wrap(async (req, res) => {
 ${appHash}`
     : `${brand}: votre code est ${code}. Valide 5 min.`;
   const smsResult = await sendSms(phone, text.replace('\\n', '\n'));
+  return { code, smsResult };
+}
+
+app.post('/auth/request-otp', otpLimiter, wrap(async (req, res) => {
+  const phone = digits(req.body.phone);
+  if (phone.length < 8 || phone.length > 15) {
+    throw httpErr(400, 'Numéro de téléphone invalide.', { code: 'err_phone_invalid' });
+  }
+  const { code, smsResult } = await sendOtpCode(phone, req.body.app_hash);
   const payload = { ok: true, retry_after: 60, expires_in: 300 };
   if (OTP_DEBUG) {
     payload.debug_code = code;
@@ -514,6 +520,37 @@ ${appHash}`
     console.log(`[OTP_DEBUG] +${phone} code=${code}`);
   }
   res.json(payload);
+}));
+
+// ── Mot de passe oublié : code SMS puis nouveau mot de passe ───────────────────
+app.post('/auth/forgot', otpLimiter, wrap(async (req, res) => {
+  const phone = digits(req.body.phone);
+  if (phone.length < 8 || phone.length > 15) throw httpErr(400, 'Numéro de téléphone invalide.', { code: 'err_phone_invalid' });
+  // même réponse que le compte existe ou non (on ne révèle pas qui a un compte)
+  const u = (await q('SELECT id FROM users WHERE phone=$1 AND password_hash IS NOT NULL', [phone])).rows[0];
+  if (u) await sendOtpCode(phone, req.body.app_hash);
+  res.json({ ok: true, retry_after: 60, expires_in: 300 });
+}));
+
+app.post('/auth/reset-password', otpLimiter, wrap(async (req, res) => {
+  const phone = digits(req.body.phone);
+  const code = String(req.body.code || '').trim();
+  const password = String(req.body.password || '');
+  if (password.length < 6) throw httpErr(400, 'Mot de passe trop court (6 caractères min.).', { code: 'err_password_min' });
+  const o = (await q('SELECT * FROM otp_codes WHERE phone=$1', [phone])).rows[0];
+  if (!o || new Date(o.expires_at) < new Date()) throw httpErr(400, 'Code expiré : demandez-en un nouveau.', { code: 'err_otp_expired' });
+  if (o.tries >= 5) throw httpErr(429, 'Trop d’essais : demandez un nouveau code.', { code: 'err_otp_tries' });
+  if (o.code_hash !== hashOtp(code)) {
+    await q('UPDATE otp_codes SET tries = tries + 1 WHERE phone=$1', [phone]);
+    throw httpErr(400, 'Code incorrect.', { code: 'err_otp_wrong' });
+  }
+  const u = (await q('SELECT * FROM users WHERE phone=$1 AND password_hash IS NOT NULL', [phone])).rows[0];
+  if (!u) throw httpErr(400, 'Code expiré : demandez-en un nouveau.', { code: 'err_otp_expired' });
+  await q('DELETE FROM otp_codes WHERE phone=$1', [phone]);
+  const hash = await bcrypt.hash(password, 10);
+  const row = (await q('UPDATE users SET password_hash=$1 WHERE id=$2 RETURNING *', [hash, u.id])).rows[0];
+  const token = jwt.sign({ sub: row.id }, JWT_SECRET, { expiresIn: '90d' });
+  res.json({ token, user: await publicUser(row) });
 }));
 
 app.post('/auth/verify-otp', otpLimiter, wrap(async (req, res) => {
