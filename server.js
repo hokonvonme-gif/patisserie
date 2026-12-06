@@ -528,8 +528,16 @@ app.post('/auth/forgot', otpLimiter, wrap(async (req, res) => {
   if (phone.length < 8 || phone.length > 15) throw httpErr(400, 'Numéro de téléphone invalide.', { code: 'err_phone_invalid' });
   // même réponse que le compte existe ou non (on ne révèle pas qui a un compte)
   const u = (await q('SELECT id FROM users WHERE phone=$1 AND password_hash IS NOT NULL', [phone])).rows[0];
-  if (u) await sendOtpCode(phone, req.body.app_hash);
-  res.json({ ok: true, retry_after: 60, expires_in: 300 });
+  let devCode = null;
+  if (u) {
+    const sent = await sendOtpCode(phone, req.body.app_hash);
+    // Mode DÉVELOPPEMENT (comme DIFA) : le code est renvoyé à l'app qui remplit le champ toute seule.
+    // À désactiver avant la mise en ligne : OTP_DEV_AUTOFILL=false (sinon n'importe qui pourrait réinitialiser un mot de passe).
+    if (env.OTP_DEV_AUTOFILL === 'true' || env.NODE_ENV !== 'production') devCode = String(sent.code);
+  }
+  const out = { ok: true, retry_after: 60, expires_in: 300 };
+  if (devCode) out.debug_code = devCode;
+  res.json(out);
 }));
 
 app.post('/auth/reset-password', otpLimiter, wrap(async (req, res) => {
@@ -1961,6 +1969,7 @@ app.use((err, req, res, _next) => {
     await ensureBucket();
     if (!env.ADMIN_PHONE) console.warn('⚠️  ADMIN_PHONE est vide : personne ne peut s’inscrire comme responsable.');
     if (!enabledProviders().length) console.warn('⚠️  Aucune clé de paiement (Flutterwave/Paystack) : la livraison est désactivée tant que le paiement en ligne n’est pas configuré.');
+    if (env.OTP_DEV_AUTOFILL === 'true') console.warn('⚠️  OTP_DEV_AUTOFILL=true : le code SMS est renvoyé à l’app (mode développement). Mettez false avant la mise en ligne.');
     if (!GROQ_KEYS.length) console.warn('⚠️  GROQ_API_KEYS est vide : l’assistant IA et la traduction des messages clients sont désactivés.');
     if (env.OTP_DEBUG === 'true' && IS_PROD) console.warn('⚠️  OTP_DEBUG ignoré en production (sécurité).');
     app.listen(PORT, '0.0.0.0', () => console.log(`✅ API pâtisserie démarrée sur le port ${PORT}`));
